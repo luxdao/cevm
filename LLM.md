@@ -1,2 +1,2 @@
-# cevm — AI Assistant Context
+# cevm
 
