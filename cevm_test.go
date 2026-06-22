@@ -4,8 +4,8 @@ import "testing"
 
 // Tests in this file run under both `cgo` and `!cgo` builds. They cover the
 // parts of the API that don't depend on the C++ library: enum stringers,
-// constant exports, and the empty-input fast-paths that ExecuteBlock /
-// ExecuteBlockV2 promise to return without error.
+// constant exports, and the empty-input fast-path that ExecuteBlock promises
+// to return without error.
 
 func TestBackendString(t *testing.T) {
 	tests := []struct {
@@ -75,26 +75,30 @@ func TestPluginExists(t *testing.T) {
 
 // TestExecuteBlockEmpty must succeed on both cgo and nocgo paths: the API
 // contract is "empty input ⇒ empty result, no error" regardless of build.
+// It covers the bare call and both functional-option forms so every option
+// path honours the empty-input fast-path.
 func TestExecuteBlockEmpty(t *testing.T) {
-	result, err := ExecuteBlock(CPUSequential, nil)
-	if err != nil {
-		t.Fatalf("ExecuteBlock(nil) returned error: %v", err)
+	cases := []struct {
+		name string
+		opts []BlockOption
+	}{
+		{"bare", nil},
+		{"with-threads", []BlockOption{WithThreads(0)}},
+		{"with-context", []BlockOption{WithThreads(0), WithContext(nil)}},
 	}
-	if result.TotalGas != 0 {
-		t.Errorf("expected 0 total gas for empty block, got %d", result.TotalGas)
-	}
-}
-
-func TestExecuteBlockV2Empty(t *testing.T) {
-	result, err := ExecuteBlockV2(CPUSequential, 0, nil)
-	if err != nil {
-		t.Fatalf("ExecuteBlockV2(nil) returned error: %v", err)
-	}
-	if result.ABIVersion != ABIVersion {
-		t.Errorf("ABIVersion = %d, want %d", result.ABIVersion, ABIVersion)
-	}
-	if result.TotalGas != 0 {
-		t.Errorf("expected 0 total gas for empty block, got %d", result.TotalGas)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := ExecuteBlock(CPUSequential, nil, tc.opts...)
+			if err != nil {
+				t.Fatalf("ExecuteBlock(nil) returned error: %v", err)
+			}
+			if result.ABIVersion != ABIVersion {
+				t.Errorf("ABIVersion = %d, want %d", result.ABIVersion, ABIVersion)
+			}
+			if result.TotalGas != 0 {
+				t.Errorf("expected 0 total gas for empty block, got %d", result.TotalGas)
+			}
+		})
 	}
 }
 
@@ -126,27 +130,11 @@ func TestHealth_AlwaysReturnsReports(t *testing.T) {
 	}
 }
 
-// TestExecuteBlockV3Empty checks the V3 entry point honours the same
-// "empty input ⇒ empty result, no error" contract as V1/V2, on both
-// cgo and nocgo builds.
-func TestExecuteBlockV3Empty(t *testing.T) {
-	result, err := ExecuteBlockV3(CPUSequential, 0, nil, nil)
-	if err != nil {
-		t.Fatalf("ExecuteBlockV3(nil, nil) returned error: %v", err)
-	}
-	if result.ABIVersion != ABIVersion {
-		t.Errorf("ABIVersion = %d, want %d", result.ABIVersion, ABIVersion)
-	}
-	if result.TotalGas != 0 {
-		t.Errorf("expected 0 total gas for empty block, got %d", result.TotalGas)
-	}
-}
-
 // TestABIVersion locks the ABIVersion constant so a careless bump is caught
 // by code review. Update both this test and ABIVersion together when the
 // C ABI surface changes.
 func TestABIVersion(t *testing.T) {
-	const want uint32 = 5
+	const want uint32 = 6
 	if ABIVersion != want {
 		t.Errorf("ABIVersion = %d, want %d (update C-side EVM_GPU_ABI_VERSION in lockstep)",
 			ABIVersion, want)

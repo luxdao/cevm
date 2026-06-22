@@ -3,17 +3,22 @@
 package cevm
 
 /*
-#cgo CFLAGS: -I${SRCDIR}/../../luxcpp/cevm/lib/evm/gpu
-#cgo LDFLAGS: -L${SRCDIR}/../../luxcpp/cevm/build/lib
-#cgo LDFLAGS: -L${SRCDIR}/../../luxcpp/cevm/build/lib/evm
-#cgo LDFLAGS: -L${SRCDIR}/../../luxcpp/cevm/build/lib/evm/luxcpp-gpu
-#cgo LDFLAGS: -L${SRCDIR}/../../luxcpp/cevm/build/lib/cevm_precompiles
-#cgo LDFLAGS: -Wl,-rpath,${SRCDIR}/../../luxcpp/cevm/build/lib
-#cgo LDFLAGS: -Wl,-rpath,${SRCDIR}/../../luxcpp/cevm/build/lib/evm/luxcpp-gpu
+#cgo CFLAGS: -I${SRCDIR}/../../../luxcpp/cevm/lib/evm/gpu
+#cgo LDFLAGS: -L${SRCDIR}/../../../luxcpp/cevm/build/lib
+#cgo LDFLAGS: -L${SRCDIR}/../../../luxcpp/cevm/build/lib/evm
+#cgo LDFLAGS: -L${SRCDIR}/../../../luxcpp/cevm/build/lib/evm/luxcpp-gpu
+#cgo LDFLAGS: -L${SRCDIR}/../../../luxcpp/cevm/build/lib/cevm_precompiles
+#cgo LDFLAGS: -Wl,-rpath,${SRCDIR}/../../../luxcpp/cevm/build/lib
+#cgo LDFLAGS: -Wl,-rpath,${SRCDIR}/../../../luxcpp/cevm/build/lib/evm/luxcpp-gpu
 #cgo LDFLAGS: -levm
 #cgo darwin LDFLAGS: -levm-gpu -levm-metal-hosts -levm-kernel-metal -levm-gpu -lluxgpu -lcevm_precompiles -lstdc++
 #cgo darwin LDFLAGS: -framework Metal -framework Foundation
 #cgo linux  LDFLAGS: -Wl,--start-group -levm-gpu -lluxgpu -lcevm_precompiles -Wl,--end-group -lstdc++
+// lux-crypto archives MUST come AFTER -lluxgpu/-levm-* (which reference them):
+// macOS ld is single-pass, so the providers go last. These are the _cpu crypto
+// libs libluxgpu + cevm reference (sr25519/ed25519/slhdsa/PQCLEAN/blake3/...).
+#cgo darwin LDFLAGS: -L/opt/homebrew/opt/lux-crypto/lib -Wl,-rpath,/opt/homebrew/opt/lux-crypto/lib -lcrypto -laead_cpu -lattestation_cpu -lbanderwagon_cpu -lblake2b_cpu -lblake3_cpu -lbls_cpu -lblst -lbn254_cpu -lcggmp21_cpu -led25519_cpu -levm256_cpu -lfhe_cpu -lfrost_cpu -lgpukit_cpu -lipa_cpu -lkeccak_cpu -lkzg_cpu -llamport_cpu -lmldsa_cpu -lmlkem_cpu -lmodexp_cpu -lntt_cpu -lpedersen_cpu -lpoly_mul_cpu -lposeidon_cpu -lripemd160_cpu -lsecp256k1_cpu -lslhdsa_cpu -lsecp256r1_cpu -lsr25519_cpu -lsha256
+#cgo linux  LDFLAGS: -L/opt/homebrew/opt/lux-crypto/lib -lcrypto -lsr25519_cpu -led25519_cpu -lslhdsa_cpu -lmldsa_cpu -lmlkem_cpu -lblake3_cpu -lbn254_cpu -lmodexp_cpu -lkeccak_cpu -lsecp256k1_cpu
 
 #include <stdlib.h>
 #include "go_bridge.h"
@@ -97,7 +102,14 @@ func copyU64(ptr *C.uint64_t, want uint32) []uint64 {
 	return dst
 }
 
-// ExecuteBlock runs a block of transactions through the C++ EVM.
+// ExecuteBlock runs a block of transactions through the C++ GPU Block-STM EVM
+// and returns the full result: post-execution state root, per-tx gas and
+// status, and the block-level Block-STM counters.
+//
+// Defaults (override with options): hardware-concurrency threads
+// (WithThreads), Cancun revision, zero block context (WithContext), no state
+// snapshot — so CALL/CREATE returns TxCallNotSupported and the caller falls
+// back to cevm CPU per its own policy.
 //
 // Thread safety: ExecuteBlock is safe to call from multiple goroutines
 // concurrently. The C++ engine uses thread-local kernel hosts, so each
@@ -109,136 +121,31 @@ func copyU64(ptr *C.uint64_t, want uint32) []uint64 {
 // itself is a stack-allocated local (or heap-promoted by escape analysis,
 // either way reachable) — runtime.KeepAlive(ctxs) at the end guarantees
 // the GC won't collect it while the C call is still in flight. The pinner
-// is unpinned via defer on every return path including errors.
-func ExecuteBlock(backend Backend, txs []Transaction) (*BlockResult, error) {
+// is unpinned via defer on every return path including errors. The
+// BlockContext is passed by value into a stack-allocated C struct, so it
+// doesn't need pinning.
+func ExecuteBlock(backend Backend, txs []Transaction, opts ...BlockOption) (*BlockResult, error) {
+	var o blockOpts
+	for _, opt := range opts {
+		opt(&o)
+	}
+
 	if len(txs) == 0 {
-		return &BlockResult{}, nil
+		return &BlockResult{ABIVersion: ABIVersion}, nil
 	}
 
 	var pinner runtime.Pinner
 	defer pinner.Unpin()
 	ctxs := buildTxs(txs, &pinner)
 
-	result := C.gpu_execute_block(
-		&ctxs[0],
-		C.uint32_t(len(ctxs)),
-		C.uint8_t(backend),
-	)
-	// Always free the C-allocated result, even on the error path. The C
-	// implementation of gpu_free_result is null-safe so this is a no-op
-	// when result.gas_used is nil.
-	defer C.gpu_free_result(&result)
-
-	// Defensive: the cgo call above is synchronous so ctxs is reachable
-	// throughout, but make the contract explicit so a future refactor that
-	// moves the C call into a goroutine or callback path doesn't silently
-	// break pointer reachability.
-	runtime.KeepAlive(ctxs)
-
-	if result.ok == 0 {
-		return nil, fmt.Errorf("cevm: execute_block failed")
-	}
-
-	return &BlockResult{
-		GasUsed:      copyU64(result.gas_used, uint32(result.num_txs)),
-		TotalGas:     uint64(result.total_gas),
-		ExecTimeMs:   float64(result.exec_time_ms),
-		Conflicts:    uint32(result.conflicts),
-		ReExecutions: uint32(result.re_executions),
-	}, nil
-}
-
-// ExecuteBlockV2 runs a block through the C++ EVM and returns the V2 result
-// with per-tx status and post-execution state root.
-//
-// Thread safety: same as ExecuteBlock — safe under concurrent goroutines.
-// Memory safety: same pinner + KeepAlive contract as ExecuteBlock.
-func ExecuteBlockV2(backend Backend, numThreads uint32, txs []Transaction) (*BlockResultV2, error) {
-	if len(txs) == 0 {
-		return &BlockResultV2{ABIVersion: ABIVersion}, nil
-	}
-
-	var pinner runtime.Pinner
-	defer pinner.Unpin()
-	ctxs := buildTxs(txs, &pinner)
-
-	// Pass EVM_GPU_REV_DEFAULT (Cancun = 12). v0.26 added a revision
-	// parameter so callers can target older hard forks; we always pass
-	// Cancun for production consensus paths.
-	result := C.gpu_execute_block_v2(
-		&ctxs[0],
-		C.uint32_t(len(ctxs)),
-		C.uint8_t(backend),
-		C.uint32_t(numThreads),
-		C.uint8_t(12), // EVM_GPU_REV_CANCUN = EVM_GPU_REV_DEFAULT
-	)
-	defer C.gpu_free_result_v2(&result)
-	runtime.KeepAlive(ctxs)
-
-	if result.ok == 0 {
-		return nil, fmt.Errorf("cevm: execute_block_v2 failed")
-	}
-	if uint32(result.abi_version) != ABIVersion {
-		return nil, fmt.Errorf("cevm: ABI version mismatch in result (lib=%d expected=%d)",
-			uint32(result.abi_version), ABIVersion)
-	}
-
-	br := &BlockResultV2{
-		GasUsed:      copyU64(result.gas_used, uint32(result.num_txs)),
-		TotalGas:     uint64(result.total_gas),
-		ExecTimeMs:   float64(result.exec_time_ms),
-		Conflicts:    uint32(result.conflicts),
-		ReExecutions: uint32(result.re_executions),
-		ABIVersion:   uint32(result.abi_version),
-	}
-	for i := 0; i < 32; i++ {
-		br.StateRoot[i] = byte(result.state_root[i])
-	}
-	if result.status != nil && result.num_txs > 0 {
-		const maxTxsPerBlock = 1 << 24
-		want := uint32(result.num_txs)
-		if want > maxTxsPerBlock {
-			return nil, fmt.Errorf("cevm: result.num_txs=%d exceeds sanity bound", want)
-		}
-		statSlice := unsafe.Slice((*uint8)(unsafe.Pointer(result.status)), int(want))
-		br.Status = make([]TxStatus, want)
-		for i, s := range statSlice {
-			br.Status[i] = TxStatus(s)
-		}
-	}
-	return br, nil
-}
-
-// ExecuteBlockV3 runs a block through the C++ EVM with an explicit block
-// context and returns the V2 result shape (state root + per-tx status).
-//
-// Pass `ctx == nil` for V2 semantics (zero-initialised block context — chain
-// id, timestamp, etc. all resolve to zero). Pass a populated *BlockContext
-// to feed CHAINID, TIMESTAMP, NUMBER, BASEFEE, COINBASE, etc. through to
-// every backend that consumes them (Metal kernel reads it directly; CPU
-// kernel path picks it up once the parallel agent's wiring lands; CUDA
-// host drops it until that backend grows the same overload).
-//
-// Thread safety and memory safety are identical to ExecuteBlockV2: pinner
-// over Data/Code, KeepAlive over the ctxs slice, defer-free of the result.
-// The BlockContext itself is passed by value into a stack-allocated C
-// struct, so it doesn't need pinning.
-func ExecuteBlockV3(backend Backend, numThreads uint32, txs []Transaction, ctx *BlockContext) (*BlockResultV2, error) {
-	if len(txs) == 0 {
-		return &BlockResultV2{ABIVersion: ABIVersion}, nil
-	}
-
-	var pinner runtime.Pinner
-	defer pinner.Unpin()
-	ctxs := buildTxs(txs, &pinner)
-
-	// CBlockContext is layout-compatible with cevm.BlockContext: same
-	// field order, same widths, no padding deltas. Build it on the stack
-	// so we don't need to pin it. When ctx==nil we pass a NULL pointer
-	// and the C side defaults to a zero block context.
+	// CBlockContext is layout-compatible with cevm.BlockContext: same field
+	// order, same widths, no padding deltas. Build it on the stack so we
+	// don't need to pin it. When o.ctx==nil we pass a NULL pointer and the C
+	// side defaults to a zero block context.
 	var cctxStorage C.CBlockContext
 	var cctxPtr *C.CBlockContext
-	if ctx != nil {
+	if o.ctx != nil {
+		ctx := o.ctx
 		cctxStorage.origin = *(*[20]C.uint8_t)(unsafe.Pointer(&ctx.Origin[0]))
 		cctxStorage.gas_price = C.uint64_t(ctx.GasPrice)
 		cctxStorage.timestamp = C.uint64_t(ctx.Timestamp)
@@ -258,27 +165,43 @@ func ExecuteBlockV3(backend Backend, numThreads uint32, txs []Transaction, ctx *
 		cctxPtr = &cctxStorage
 	}
 
-	result := C.gpu_execute_block_v3(
+	// The canonical C++ entry. Pass the resolved thread count and block
+	// context; revision is always Cancun (EVM_GPU_REV_DEFAULT = 12) for
+	// production consensus paths. No state snapshot is passed (NULL/0 ⇒
+	// CALL/CREATE returns CallNotSupported); code_blob is unused without one.
+	result := C.gpu_execute_block(
 		&ctxs[0],
 		C.uint32_t(len(ctxs)),
 		C.uint8_t(backend),
-		C.uint32_t(numThreads),
-		C.uint8_t(12), // EVM_GPU_REV_CANCUN
-		cctxPtr,
+		C.uint32_t(o.numThreads), // 0 ⇒ hardware concurrency for CPU_PARALLEL
+		C.uint8_t(12),            // revision: EVM_GPU_REV_CANCUN = EVM_GPU_REV_DEFAULT
+		cctxPtr,                  // block_ctx: caller-supplied or NULL (zero ctx)
+		nil,                      // accounts: no state snapshot
+		0,                        // n_accounts
+		nil,                      // code_blob
+		0,                        // code_blob_size
 	)
-	defer C.gpu_free_result_v2(&result)
+	// Always free the C-allocated result, even on the error path. The C
+	// implementation of gpu_free_result is null-safe so this is a no-op when
+	// result.gas_used is nil.
+	defer C.gpu_free_result(&result)
+
+	// Defensive: the cgo call above is synchronous so ctxs / cctxStorage are
+	// reachable throughout, but make the contract explicit so a future
+	// refactor that moves the C call into a goroutine or callback path
+	// doesn't silently break pointer reachability.
 	runtime.KeepAlive(ctxs)
 	runtime.KeepAlive(cctxStorage)
 
 	if result.ok == 0 {
-		return nil, fmt.Errorf("cevm: execute_block_v3 failed")
+		return nil, fmt.Errorf("cevm: execute_block failed")
 	}
 	if uint32(result.abi_version) != ABIVersion {
 		return nil, fmt.Errorf("cevm: ABI version mismatch in result (lib=%d expected=%d)",
 			uint32(result.abi_version), ABIVersion)
 	}
 
-	br := &BlockResultV2{
+	br := &BlockResult{
 		GasUsed:      copyU64(result.gas_used, uint32(result.num_txs)),
 		TotalGas:     uint64(result.total_gas),
 		ExecTimeMs:   float64(result.exec_time_ms),
@@ -567,7 +490,7 @@ func runHealthProbe(b Backend, p healthProbe, isGPU bool) HealthProbeResult {
 		GasPrice: 1,
 	}
 	pr := HealthProbeResult{Name: p.name}
-	r, err := ExecuteBlockV2(b, 0, []Transaction{tx})
+	r, err := ExecuteBlock(b, []Transaction{tx})
 	if err != nil {
 		pr.Err = fmt.Errorf("probe %q: %w", p.name, err)
 		return pr

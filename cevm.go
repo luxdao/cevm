@@ -14,8 +14,8 @@
 //
 // # Concurrency model
 //
-// ExecuteBlock and ExecuteBlockV2 are safe to call concurrently from
-// multiple goroutines. The implementation guarantees:
+// ExecuteBlock is safe to call concurrently from multiple goroutines. The
+// implementation guarantees:
 //
 //  1. No shared mutable state on the Go side. Every call allocates a fresh
 //     []C.CGpuTx for its inputs and a fresh runtime.Pinner for its lifetime.
@@ -23,9 +23,9 @@
 //     tx.Code) that the C side dereferences, and is unpinned via defer
 //     after the C call returns — including on the error path.
 //
-//  2. The C result is freed via defer (gpu_free_result / gpu_free_result_v2)
-//     on every code path including failure. Gas/status arrays are copied
-//     into Go-owned slices before the result is freed.
+//  2. The C result is freed via defer (gpu_free_result) on every code path
+//     including failure. Gas/status arrays are copied into Go-owned slices
+//     before the result is freed.
 //
 //  3. The C++ engine uses a thread_local engine cache (one per OS thread
 //     reached by goroutines via cgo) for the Keccak hasher; per-instance
@@ -104,10 +104,16 @@ type Transaction struct {
 	GasPrice uint64
 }
 
-// BlockResult holds the outcome of executing a block of transactions.
+// BlockResult holds the full outcome of executing a block of transactions:
+// the post-execution state root, per-tx gas and status, and the block-level
+// Block-STM counters. It is the single result type returned by ExecuteBlock.
 type BlockResult struct {
+	// StateRoot is the post-execution state root (Keccak-256).
+	StateRoot [32]byte
 	// GasUsed per transaction, indexed by position.
 	GasUsed []uint64
+	// Status per transaction, indexed by position.
+	Status []TxStatus
 	// TotalGas consumed by the entire block.
 	TotalGas uint64
 	// ExecTimeMs is wall-clock execution time in milliseconds.
@@ -116,9 +122,11 @@ type BlockResult struct {
 	Conflicts uint32
 	// ReExecutions caused by conflicts.
 	ReExecutions uint32
+	// ABIVersion reported by the C++ library for this result.
+	ABIVersion uint32
 }
 
-// TxStatus is a per-transaction execution outcome from the V2 ABI.
+// TxStatus is a per-transaction execution outcome reported by the C++ EVM.
 type TxStatus uint8
 
 const (
@@ -150,27 +158,14 @@ func (s TxStatus) String() string {
 	}
 }
 
-// BlockResultV2 extends BlockResult with the V2 ABI fields: per-tx status
-// and the post-execution state root.
-type BlockResultV2 struct {
-	StateRoot [32]byte
-	GasUsed   []uint64
-	Status    []TxStatus
-	TotalGas  uint64
-	ExecTimeMs   float64
-	Conflicts    uint32
-	ReExecutions uint32
-	ABIVersion   uint32
-}
-
 // BlockContext is the block-level execution context shared by every
 // transaction in a block. It feeds the EVM opcodes that report block-level
 // state: TIMESTAMP, NUMBER, CHAINID, BASEFEE, COINBASE, GASLIMIT,
 // PREVRANDAO, BLOBHASH, BLOBBASEFEE.
 //
-// Pass a non-nil *BlockContext to ExecuteBlockV3 when the call must mirror
-// real chain semantics (consensus, replay, fork-aware execution). The
-// zero-value is the documented "no context" default — chain id resolves
+// Pass a non-nil *BlockContext via WithContext to ExecuteBlock when the call
+// must mirror real chain semantics (consensus, replay, fork-aware execution).
+// The zero-value is the documented "no context" default — chain id resolves
 // to 0, timestamp to 0, etc., which matches the dispatcher's pre-v0.26
 // behaviour.
 //
@@ -197,7 +192,32 @@ type BlockContext struct {
 // ABIVersion is the C ABI version this Go module expects. Compare against
 // the loaded library's gpu_abi_version() to detect version skew.
 //
-// v5 (v0.26.0): added gpu_execute_block_v3 with CBlockContext (TIMESTAMP,
-// NUMBER, CHAINID, BASEFEE, etc.) and per-tx status[] in BlockResult. V2
-// callers still work; only ExecuteBlockV3 sees the new BlockContext fields.
-const ABIVersion uint32 = 5
+// v6: the versioned gpu_execute_block / _v2 / _v3 / _v4 entries were collapsed
+// to a single canonical gpu_execute_block returning CGpuBlockResult (state
+// root + per-tx gas + per-tx status). The Go API matches: one ExecuteBlock
+// with functional options (WithThreads, WithContext).
+const ABIVersion uint32 = 6
+
+// BlockOption configures a single ExecuteBlock call. The zero set of options
+// is the documented default: hardware-concurrency threads and no block
+// context (zero-initialised).
+type BlockOption func(*blockOpts)
+
+// blockOpts is the resolved option set applied to one ExecuteBlock call.
+type blockOpts struct {
+	numThreads uint32
+	ctx        *BlockContext
+}
+
+// WithThreads sets the worker thread count for the CPUParallel backend.
+// n == 0 (the default) selects hardware concurrency.
+func WithThreads(n uint32) BlockOption {
+	return func(o *blockOpts) { o.numThreads = n }
+}
+
+// WithContext supplies the block-level execution context (CHAINID, TIMESTAMP,
+// NUMBER, BASEFEE, COINBASE, etc.). A nil ctx (the default) means the
+// zero-initialised "no context" block.
+func WithContext(ctx *BlockContext) BlockOption {
+	return func(o *blockOpts) { o.ctx = ctx }
+}
