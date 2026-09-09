@@ -3,13 +3,13 @@
 package cevm
 
 /*
-#cgo CFLAGS: -I${SRCDIR}/../../../luxcpp/cevm/lib/evm/gpu
-#cgo LDFLAGS: -L${SRCDIR}/../../../luxcpp/cevm/build/lib
-#cgo LDFLAGS: -L${SRCDIR}/../../../luxcpp/cevm/build/lib/evm
-#cgo LDFLAGS: -L${SRCDIR}/../../../luxcpp/cevm/build/lib/evm/luxcpp-gpu
-#cgo LDFLAGS: -L${SRCDIR}/../../../luxcpp/cevm/build/lib/cevm_precompiles
-#cgo LDFLAGS: -Wl,-rpath,${SRCDIR}/../../../luxcpp/cevm/build/lib
-#cgo LDFLAGS: -Wl,-rpath,${SRCDIR}/../../../luxcpp/cevm/build/lib/evm/luxcpp-gpu
+#cgo CFLAGS: -I${SRCDIR}/../../luxcpp/cevm/lib/evm/gpu
+#cgo LDFLAGS: -L${SRCDIR}/../../luxcpp/cevm/build/lib
+#cgo LDFLAGS: -L${SRCDIR}/../../luxcpp/cevm/build/lib/evm
+#cgo LDFLAGS: -L${SRCDIR}/../../luxcpp/cevm/build/lib/evm/luxcpp-gpu
+#cgo LDFLAGS: -L${SRCDIR}/../../luxcpp/cevm/build/lib/cevm_precompiles
+#cgo LDFLAGS: -Wl,-rpath,${SRCDIR}/../../luxcpp/cevm/build/lib
+#cgo LDFLAGS: -Wl,-rpath,${SRCDIR}/../../luxcpp/cevm/build/lib/evm/luxcpp-gpu
 #cgo LDFLAGS: -levm
 #cgo darwin LDFLAGS: -levm-gpu -levm-metal-hosts -levm-kernel-metal -levm-gpu -lluxgpu -lcevm_precompiles -lstdc++
 #cgo darwin LDFLAGS: -framework Metal -framework Foundation
