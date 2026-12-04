@@ -1,3 +1,3 @@
-module github.com/luxfi/cevm
+module lux.network/cevm
 
 go 1.26.8
